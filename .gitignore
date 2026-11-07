@@ -1,0 +1,14 @@
+# build output
+/build/
+/chat
+*.o
+*.d
+*.dSYM/
+
+# files received at runtime
+/downloads/
+
+# OS / editor noise
+.DS_Store
+.vscode/
+*.swp

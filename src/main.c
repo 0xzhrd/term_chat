@@ -1,92 +1,82 @@
-/* main.c           : 
-   author           : 
-   date             : 
-   revision history : 
-*/
+/* main.c : argument parsing, signal setup and mode dispatch. */
+#include <stdio.h>
+#include <string.h>
 
-#include "../include/headers.h"
+#include "session.h"
+#include "ui.h"
 
-MessageBuffer  g_msg_buffer;
-struct termios g_orig_termios;
-int g_term_height = 24;
-int g_term_width = 80;
 volatile sig_atomic_t g_running = 1;
 volatile sig_atomic_t g_terminal_resized = 0;
-volatile sig_atomic_t g_term_state_saved = 0;
-int g_scroll_offset = 0;
 
-
-void signal_handler(int signum)
+static void on_signal(int signum)
 {
-    if(signum == SIGINT || signum == SIGTERM)
-    {
-        g_running = 0;
-        if(g_term_state_saved)
-        {
-            (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_orig_termios);
-        }
-    }
-    else if(signum == SIGWINCH)
+    if(signum == SIGWINCH)
     {
         g_terminal_resized = 1;
+        return;
     }
+    /* SIGINT / SIGTERM / SIGHUP: stop the loops and put the tty back now,
+     * in case we are stuck in a blocking call. tcsetattr is signal-safe. */
+    g_running = 0;
+    term_restore_state();
 }
 
-void setup_signal_handlers(void)
+static void setup_signal_handlers(void)
 {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = signal_handler;
+    sa.sa_handler = on_signal;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
+    sa.sa_flags = 0;               /* no SA_RESTART: we want select() to wake up */
 
     (void)sigaction(SIGINT, &sa, NULL);
     (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGHUP, &sa, NULL);
     (void)sigaction(SIGWINCH, &sa, NULL);
 
-    signal(SIGPIPE, SIG_IGN);
+    /* Writing to a closed socket must return EPIPE, not kill us. */
+    struct sigaction ign;
+    memset(&ign, 0, sizeof(ign));
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    (void)sigaction(SIGPIPE, &ign, NULL);
+}
+
+static void usage(const char *prog)
+{
+    fprintf(stderr,
+            "Usage:\n"
+            "  %s server <port>\n"
+            "  %s client <host> <port>\n",
+            prog, prog);
 }
 
 int main(int argc, char *argv[])
 {
     if(argc < 2)
     {
-        fprintf(stderr, "Usage: %s <mode> [port] [ip/port]\n", argv[0]);
-        fprintf(stderr, "Server mode: %s server <port>\n", argv[0]);
-        fprintf(stderr, "Client mode: %s client <server_ip> <server_port>\n", argv[0]);
-        return(1);
+        usage(argv[0]);
+        return 1;
     }
 
-    init_message_buffer(&g_msg_buffer);
+    int rc;
+    ui_init();
     setup_signal_handlers();
 
-    if(strcmp(argv[1], "server") == 0)
+    if(strcmp(argv[1], "server") == 0 && argc == 3)
     {
-        if(argc < 3)
-        {
-            fprintf(stderr, "Server mode requires a port number.\n");
-            destroy_message_buffer(&g_msg_buffer);
-            return(1);
-        }
-        HandleClient(argv);
+        rc = run_server(argv[2]);
     }
-    else if(strcmp(argv[1], "client") == 0)
+    else if(strcmp(argv[1], "client") == 0 && argc == 4)
     {
-        if(argc < 4)
-        {
-            fprintf(stderr, "Client mode requires server IP and port.\n");
-            return(1);
-        }
-        HandleServer(argv);
+        rc = run_client(argv[2], argv[3]);
     }
     else
     {
-        fprintf(stderr, "Unknown mode: %s\n", argv[1]);
-        destroy_message_buffer(&g_msg_buffer);
-        return(1);
+        usage(argv[0]);
+        rc = 1;
     }
 
-    cleanup_terminal();
-    destroy_message_buffer(&g_msg_buffer);
-    return(0);
+    ui_shutdown();
+    return rc;
 }
