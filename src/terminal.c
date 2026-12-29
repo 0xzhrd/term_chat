@@ -1,4 +1,5 @@
 /* terminal.c : termios raw mode, ANSI cursor control and key decoding. */
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
@@ -55,15 +56,55 @@ void term_set_raw_mode(void)
     struct termios raw = s_orig_termios;
     /* No line buffering, no echo. ISIG stays on so Ctrl+C still works. */
     raw.c_lflag &= ~((tcflag_t)ICANON | (tcflag_t)ECHO);
+    /* No Ctrl+Z: suspending would leave the shell on our alternate screen. */
+    raw.c_cc[VSUSP] = _POSIX_VDISABLE;
+#ifdef VDSUSP
+    raw.c_cc[VDSUSP] = _POSIX_VDISABLE;     /* Ctrl+Y on macOS / BSD */
+#endif
     raw.c_cc[VMIN] = 0;
     raw.c_cc[VTIME] = 0;
     (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
 }
 
-void term_clear_screen(void)
+int term_read_secret(const char *prompt, char *out, size_t out_size)
 {
-    fputs("\x1b[2J\x1b[H", stdout);
+    if(!s_state_saved)
+        return -1;
+
+    struct termios quiet = s_orig_termios;
+    quiet.c_lflag &= ~(tcflag_t)ECHO;
+    quiet.c_lflag |= (tcflag_t)ICANON;
+    quiet.c_cc[VSUSP] = _POSIX_VDISABLE;    /* don't get suspended with echo off */
+    if(tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet) != 0)
+        return -1;
+    fputs(prompt, stdout);
     fflush(stdout);
+
+    size_t len = 0;
+    bool too_long = false;
+    bool done = false;
+    while(g_running && !done)
+    {
+        char c;
+        ssize_t n = read(STDIN_FILENO, &c, 1);
+        if(n < 0 && errno == EINTR)
+            continue;
+        if(n <= 0)
+            break;                          /* Ctrl+D or terminal gone */
+        if(c == '\n')
+            done = true;
+        else if(len + 1 < out_size)
+            out[len++] = c;
+        else
+            too_long = true;
+    }
+    out[len] = '\0';
+
+    term_restore_state();
+    putchar('\n');
+    if(too_long)
+        fprintf(stderr, "Too long: use at most %zu characters.\n", out_size - 1);
+    return (done && !too_long) ? 0 : -1;
 }
 
 void term_move_cursor(int row, int col)
@@ -124,7 +165,7 @@ int term_read_key(void)
 
     unsigned char next;
     if(!read_byte(&next, ESC_WAIT_MS))
-        return KEY_NONE;                    /* lone Esc */
+        return KEY_ESC;                     /* lone Esc */
 
     if(next == 'O')                         /* SS3: ESC O A (application cursor mode) */
     {

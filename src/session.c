@@ -1,14 +1,13 @@
 /* session.c : the interactive chat loop shared by server and client.
  *
  * Multiplexes the socket and the keyboard with select(), so it behaves the
- * same on macOS, Linux and WSL without threads.
+ * same on macOS, Linux and WSL without threads. Nothing in the loop blocks:
+ * a slow or silent peer never freezes the screen.
  */
 #include <errno.h>
 #include <stdbool.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/select.h>
-#include <sys/socket.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -17,13 +16,22 @@
 #include "transfer.h"
 #include "ui.h"
 
-#define CMD_QUIT  "::quit"
-#define CMD_SEND  "::send"
+/* If `line` is the command `name`, returns its (possibly empty) argument. */
+static const char *command_args(const char *line, const char *name)
+{
+    size_t len = strlen(name);
+    if(strncmp(line, name, len) != 0)
+        return NULL;
+    line += len;
+    return (*line == '\0' || *line == ' ' || *line == '\t') ? line : NULL;
+}
 
 /* Handles one line typed by the user. Returns false when the session must end. */
-static bool handle_line(int sock, const char *line, SessionEnd *end)
+static bool handle_line(Conn *c, Transfer *t, const char *line, SessionEnd *end)
 {
-    if(strcmp(line, CMD_QUIT) == 0)
+    const char *args;
+
+    if(command_args(line, "::quit") != NULL)
     {
         *end = SESSION_USER_QUIT;
         return false;
@@ -31,71 +39,49 @@ static bool handle_line(int sock, const char *line, SessionEnd *end)
 
     ui_add_message(MSG_SELF, line);
 
-    size_t prefix_len = strlen(CMD_SEND);
-    if(strncmp(line, CMD_SEND, prefix_len) == 0 &&
-       (line[prefix_len] == '\0' || line[prefix_len] == ' ' || line[prefix_len] == '\t'))
-    {
-        char path[PATH_BUF];
-        if(transfer_parse_path(line + prefix_len, path, sizeof(path)) != 0)
-        {
-            ui_system("Usage: ::send /path/to/file");
-            return true;
-        }
-        if(transfer_offer_and_send(sock, path) == TRANSFER_CONN_LOST)
-        {
-            *end = SESSION_PEER_LEFT;
-            return false;
-        }
-        return true;
-    }
-
-    /* Chat text is not framed, so the protocol token itself cannot be sent
-     * as a message: the peer would take it as a file offer. */
-    if(strcmp(line, PROTO_FILE_OFFER) == 0)
-    {
-        ui_system("That text is reserved by the file transfer protocol.");
-        return true;
-    }
-
-    if(send_all(sock, line, strlen(line)) < 0)
-    {
-        ui_system("send() failed: %s", strerror(errno));
-        *end = SESSION_PEER_LEFT;
-        return false;
-    }
+    if((args = command_args(line, "::send")) != NULL)
+        transfer_send(t, c, args);
+    else if(command_args(line, "::accept") != NULL)
+        transfer_accept(t, c);
+    else if(command_args(line, "::reject") != NULL)
+        transfer_reject(t, c);
+    else if(command_args(line, "::cancel") != NULL)
+        transfer_cancel(t, c);
+    else
+        conn_send(c, REC_TEXT, line, strlen(line), NULL, 0);
     return true;
 }
 
-/* Reads whatever the peer sent. Returns false when the session must end. */
-static bool handle_socket(int sock, SessionEnd *end)
+/* Handles one record from the peer. Returns false when the session must end. */
+static bool handle_record(Conn *c, Transfer *t, uint8_t type, const uint8_t *payload, size_t len,
+                          SessionEnd *end)
 {
-    char buffer[BUFSIZE];
-    ssize_t n = recv(sock, buffer, sizeof(buffer) - 1, 0);
-    if(n < 0 && errno == EINTR)
-        return true;
-    if(n <= 0)
+    *end = SESSION_BAD_PEER;
+    switch(type)
     {
-        *end = SESSION_PEER_LEFT;
-        return false;
-    }
-    buffer[n] = '\0';
-
-    if(strcmp(buffer, PROTO_FILE_OFFER) == 0)
-    {
-        if(transfer_accept_and_receive(sock) == TRANSFER_CONN_LOST)
+        case REC_TEXT:
         {
-            *end = SESSION_PEER_LEFT;
-            return false;
+            char text[MAX_INPUT_LEN];
+            if(len == 0 || len >= sizeof(text))
+                return false;
+            memcpy(text, payload, len);
+            text[len] = '\0';
+            ui_add_message(MSG_PEER, text);     /* removes control characters */
+            return true;
         }
-        return true;
+        case REC_PING:
+            return len == 0;
+        case REC_BYE:
+            if(len == 0)
+                *end = SESSION_PEER_LEFT;
+            return false;
+        default:
+            return transfer_on_record(t, c, type, payload, len);
     }
-
-    ui_add_message(MSG_PEER, buffer);
-    return true;
 }
 
 /* Handles one key press. Returns false when the session must end. */
-static bool handle_key(int sock, int key, SessionEnd *end)
+static bool handle_key(Conn *c, Transfer *t, int key, SessionEnd *end)
 {
     switch(key)
     {
@@ -104,6 +90,8 @@ static bool handle_key(int sock, int key, SessionEnd *end)
         case KEY_DOWN:      ui_scroll(-1); break;
         case KEY_PAGE_UP:   ui_scroll(ui_page_size()); break;
         case KEY_PAGE_DOWN: ui_scroll(-ui_page_size()); break;
+        case KEY_ESC:       ui_scroll_to_bottom(); break;
+        case 12:            ui_render(); break;           /* Ctrl+L: redraw */
         case KEY_LEFT:      ui_input_move(-1); break;
         case KEY_RIGHT:     ui_input_move(1); break;
         case KEY_HOME:      ui_input_home(); break;
@@ -118,7 +106,7 @@ static bool handle_key(int sock, int key, SessionEnd *end)
             char line[MAX_INPUT_LEN];
             ui_input_take(line, sizeof(line));
             if(line[0] != '\0')
-                return handle_line(sock, line, end);
+                return handle_line(c, t, line, end);
             break;
         }
 
@@ -130,12 +118,45 @@ static bool handle_key(int sock, int key, SessionEnd *end)
     return true;
 }
 
-SessionEnd chat_session(int sock)
+/* Reads what has arrived and handles every complete record in it. */
+static bool read_records(Conn *c, Transfer *t, SessionEnd *end)
 {
-    /* Drop anything typed while we were waiting for a connection. */
-    (void)tcflush(STDIN_FILENO, TCIFLUSH);
-    ui_render();
+    bool open = conn_fill(c);
 
+    uint8_t type;
+    const uint8_t *payload;
+    size_t len;
+    NextResult next;
+    while((next = conn_next(c, &type, &payload, &len)) == NEXT_RECORD)
+    {
+        if(!handle_record(c, t, type, payload, len, end))
+            return false;
+    }
+    if(next == NEXT_BAD)
+    {
+        *end = SESSION_BAD_PEER;
+        return false;
+    }
+    if(!open)
+    {
+        *end = SESSION_LOST;     /* closed without REC_BYE */
+        return false;
+    }
+    return true;
+}
+
+static bool handle_socket(Conn *c, Transfer *t, SessionEnd *end)
+{
+    /* One redraw per batch: a peer that floods us with messages must not
+     * keep us so busy drawing that the keyboard stops responding. */
+    ui_hold();
+    bool keep_going = read_records(c, t, end);
+    ui_release();
+    return keep_going;
+}
+
+static SessionEnd run_loop(Conn *c, Transfer *t)
+{
     SessionEnd end = SESSION_INTERRUPTED;
 
     while(g_running)
@@ -147,17 +168,25 @@ SessionEnd chat_session(int sock)
             ui_render();
         }
 
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(sock, &fds);
-        FD_SET(STDIN_FILENO, &fds);
-        int max_fd = (sock > STDIN_FILENO) ? sock : STDIN_FILENO;
+        transfer_pump(t, c);
+        if(!conn_flush(c) || c->broken)
+            return SESSION_LOST;
 
+        fd_set rfds, wfds;
+        FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
+        FD_SET(c->sock, &rfds);
+        FD_SET(STDIN_FILENO, &rfds);
+        if(conn_has_output(c))
+            FD_SET(c->sock, &wfds);
+        int max_fd = (c->sock > STDIN_FILENO) ? c->sock : STDIN_FILENO;
+
+        /* More file data to queue: only look, don't wait. */
         struct timeval tv;
         tv.tv_sec = 0;
-        tv.tv_usec = SELECT_TIMEOUT_US;
+        tv.tv_usec = (t->out.state == OUT_SENDING && !conn_has_output(c)) ? 0 : SELECT_TIMEOUT_US;
 
-        int ready = select(max_fd + 1, &fds, NULL, NULL, &tv);
+        int ready = select(max_fd + 1, &rfds, &wfds, NULL, &tv);
         if(ready < 0)
         {
             if(errno == EINTR)
@@ -165,15 +194,37 @@ SessionEnd chat_session(int sock)
             ui_system("select() failed: %s", strerror(errno));
             return SESSION_ERROR;
         }
-        if(ready == 0)
-            continue;
 
-        if(FD_ISSET(sock, &fds) && !handle_socket(sock, &end))
-            return end;
+        if(ready > 0)
+        {
+            if(FD_ISSET(c->sock, &rfds) && !handle_socket(c, t, &end))
+                return end;
+            if(FD_ISSET(STDIN_FILENO, &rfds) && !handle_key(c, t, term_read_key(), &end))
+                return end;
+        }
 
-        if(FD_ISSET(STDIN_FILENO, &fds) && !handle_key(sock, term_read_key(), &end))
-            return end;
+        int64_t now = now_ms();
+        if(now - c->last_rx_ms > PEER_TIMEOUT_MS)
+            return SESSION_LOST;
+        if(now - c->last_tx_ms > KEEPALIVE_MS)
+            conn_send(c, REC_PING, NULL, 0, NULL, 0);
     }
-
     return SESSION_INTERRUPTED;
+}
+
+SessionEnd chat_session(Conn *c)
+{
+    /* Drop anything typed while we were waiting for a connection. */
+    (void)tcflush(STDIN_FILENO, TCIFLUSH);
+    ui_render();
+
+    Transfer t;
+    transfer_init(&t);
+    SessionEnd end = run_loop(c, &t);
+    transfer_shutdown(&t);
+
+    if(end == SESSION_USER_QUIT || end == SESSION_INTERRUPTED)
+        conn_send(c, REC_BYE, NULL, 0, NULL, 0);
+    conn_close(c);
+    return end;
 }

@@ -4,6 +4,7 @@
 *.o
 *.d
 *.dSYM/
+__pycache__/
 
 # files received at runtime
 /downloads/

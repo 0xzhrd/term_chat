@@ -14,19 +14,19 @@
 
 /* Sizes and limits. MAX_INPUT_LEN is deliberately not called MAX_INPUT:
  * <limits.h> already defines MAX_INPUT on both Linux and macOS. */
-#define BUFSIZE             3000
-#define MAX_MESSAGES        50
+#define HISTORY_MAX         1000   /* messages kept for scrollback */
 #define MAX_INPUT_LEN       250
 #define MAX_FILE_SIZE       (50L * 1024L * 1024L)   /* 50 MB */
-#define MAX_FILENAME_LEN    255
 #define MAX_PORT            65535
 #define MAX_PENDING         5
-#define RECV_BUFFER         8192
 #define PATH_BUF            512
 
 /* Timeouts */
 #define SELECT_TIMEOUT_US   50000
-#define ACK_TIMEOUT_SEC     5
+#define SERVER_HANDSHAKE_MS 5000    /* a connection must log in within this */
+#define CLIENT_HANDSHAKE_MS 15000   /* longer: the server may be busy or backing off */
+#define KEEPALIVE_MS        15000   /* send a PING after this much silence */
+#define PEER_TIMEOUT_MS     45000   /* nothing at all for this long: peer is gone */
 
 #define DOWNLOAD_DIR        "downloads"
 

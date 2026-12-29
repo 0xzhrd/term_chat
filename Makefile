@@ -3,7 +3,8 @@
 #   make              release build -> ./chat
 #   make DEBUG=1      -O0 -g with AddressSanitizer + UBSan
 #   make CC=clang     pick a compiler (default: cc)
-#   make test         end-to-end test (needs python3)
+#   make test         crypto test vectors + end-to-end test (needs python3)
+#   make DEBUG=1 test the same, under the sanitizers
 #   make clean
 
 CC      ?= cc
@@ -12,10 +13,21 @@ UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
 TARGET    := chat
 SRC_DIR   := src
 INC_DIR   := include
-BUILD_DIR := build
+# Monocypher 4.0.3, unmodified: https://monocypher.org
+LIB_DIR   := third_party/monocypher
+
+# Separate object dirs so switching DEBUG=1 <-> release never links
+# sanitizer objects into a release binary (or the reverse).
+ifeq ($(DEBUG),1)
+    BUILD_DIR := build/debug
+else
+    BUILD_DIR := build/release
+endif
 
 SRCS := $(wildcard $(SRC_DIR)/*.c)
-OBJS := $(SRCS:$(SRC_DIR)/%.c=$(BUILD_DIR)/%.o)
+LIBS := $(wildcard $(LIB_DIR)/*.c)
+LIB_OBJS := $(LIBS:$(LIB_DIR)/%.c=$(BUILD_DIR)/%.o)
+OBJS := $(SRCS:$(SRC_DIR)/%.c=$(BUILD_DIR)/%.o) $(LIB_OBJS)
 DEPS := $(OBJS:.o=.d)
 
 WARNINGS := -Wall -Wextra -Wconversion -Wshadow -Wformat=2 -Wformat-security \
@@ -51,27 +63,42 @@ else
     PLATFORM_LDFLAGS  :=
 endif
 
-ALL_CPPFLAGS := -I$(INC_DIR) $(PLATFORM_CPPFLAGS) $(FORTIFY) -MMD -MP $(CPPFLAGS)
+ALL_CPPFLAGS := -I$(INC_DIR) -I$(LIB_DIR) $(PLATFORM_CPPFLAGS) $(FORTIFY) -MMD -MP $(CPPFLAGS)
 ALL_CFLAGS   := -std=c11 $(OPT) $(WARNINGS) -pthread -fstack-protector-strong $(CFLAGS)
 ALL_LDFLAGS  := -pthread $(LDOPT) $(PLATFORM_LDFLAGS) $(LDFLAGS)
 
 # ---- rules -------------------------------------------------------------------
 all: $(TARGET)
 
-$(TARGET): $(OBJS)
-	$(CC) $(ALL_CFLAGS) $^ -o $@ $(ALL_LDFLAGS)
+# A per-configuration stamp: switching DEBUG deletes the other stamp and
+# creates this one, which is then newer than ./chat and forces a relink.
+STAMP := $(BUILD_DIR)/.config
+
+$(TARGET): $(OBJS) $(STAMP)
+	$(CC) $(ALL_CFLAGS) $(OBJS) -o $@ $(ALL_LDFLAGS)
+
+$(STAMP): | $(BUILD_DIR)
+	rm -f build/*/.config
+	touch $@
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
+	$(CC) $(ALL_CPPFLAGS) $(ALL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/%.o: $(LIB_DIR)/%.c | $(BUILD_DIR)
 	$(CC) $(ALL_CPPFLAGS) $(ALL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR):
 	mkdir -p $@
 
-test: $(TARGET)
+$(BUILD_DIR)/crypto_test: tests/crypto_test.c $(BUILD_DIR)/cpace.o $(LIB_OBJS)
+	$(CC) $(ALL_CPPFLAGS) $(ALL_CFLAGS) $^ -o $@ $(ALL_LDFLAGS)
+
+test: $(TARGET) $(BUILD_DIR)/crypto_test
+	$(BUILD_DIR)/crypto_test
 	python3 tests/e2e_test.py ./$(TARGET)
 
 clean:
-	rm -rf $(BUILD_DIR) $(TARGET)
+	rm -rf build $(TARGET)
 
 .PHONY: all test clean
 

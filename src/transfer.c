@@ -1,21 +1,13 @@
-/* transfer.c : file transfer protocol (see net.h for the wire format).
- *
- * Rule that keeps the byte stream in sync: once the receiver has read the
- * header, it always consumes exactly `size` bytes, even if it cannot save
- * them. Anything that would break that rule ends the session instead.
- */
-#include <arpa/inet.h>
+/* transfer.c : file transfer state machines (see transfer.h). */
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "net.h"
 #include "transfer.h"
 #include "ui.h"
 
@@ -42,146 +34,211 @@ int transfer_parse_path(const char *args, char *out, size_t out_size)
     while(end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\n' || end[-1] == '\r'))
         end--;
 
-    if(end == start)
+    /* Undo shell quoting: dragging a file into the terminal pastes
+     * /tmp/My\ File.txt or '/tmp/My File.txt', and no shell is here to parse it. */
+    char plain[PATH_BUF];
+    size_t len = 0;
+    bool quoted = false;
+    if(end - start >= 2 && (*start == '\'' || *start == '"') && end[-1] == *start)
+    {
+        quoted = true;
+        start++;
+        end--;
+    }
+    for(const char *p = start; p < end; p++)
+    {
+        if(!quoted && *p == '\\' && p + 1 < end)
+            p++;
+        if(len + 1 >= sizeof(plain))
+            return -1;
+        plain[len++] = *p;
+    }
+    plain[len] = '\0';
+    if(len == 0)
         return -1;
-
-    size_t len = (size_t)(end - start);
-    int written;
 
     /* Expand "~/..." since the shell is not there to do it for us. */
+    int written;
     const char *home = getenv("HOME");
-    if(len >= 2 && start[0] == '~' && start[1] == '/' && home != NULL)
-        written = snprintf(out, out_size, "%s%.*s", home, (int)(len - 1), start + 1);
+    if(plain[0] == '~' && plain[1] == '/' && home != NULL)
+        written = snprintf(out, out_size, "%s%s", home, plain + 1);
     else
-        written = snprintf(out, out_size, "%.*s", (int)len, start);
+        written = snprintf(out, out_size, "%s", plain);
 
-    if(written < 0 || (size_t)written >= out_size)
-        return -1;
-    return 0;
+    return (written < 0 || (size_t)written >= out_size) ? -1 : 0;
 }
 
-TransferResult transfer_offer_and_send(int sock, const char *path)
+void transfer_init(Transfer *t)
 {
-    /* Validate everything locally before the peer is told a file is coming,
-     * so a typo never leaves the receiver waiting for bytes that never arrive. */
-    FILE *file = fopen(path, "rb");
-    if(file == NULL)
+    memset(t, 0, sizeof(*t));
+    t->out.fd = -1;
+    t->in.fd = -1;
+    t->in.dir_fd = -1;
+}
+
+static void send_id(Conn *c, RecordType type, uint32_t id)
+{
+    uint8_t be[4];
+    put_u32(be, id);
+    conn_send(c, type, be, sizeof(be), NULL, 0);
+}
+
+/* ---- sending -------------------------------------------------------------- */
+
+static void out_finish(Transfer *t)
+{
+    if(t->out.fd >= 0)
+        close(t->out.fd);
+    t->out.fd = -1;
+    t->out.state = OUT_IDLE;
+}
+
+void transfer_send(Transfer *t, Conn *c, const char *args)
+{
+    char path[PATH_BUF];
+    if(transfer_parse_path(args, path, sizeof(path)) != 0)
+    {
+        ui_system("Usage: ::send /path/to/file");
+        return;
+    }
+    if(t->out.state != OUT_IDLE)
+    {
+        ui_system("Still busy with %s. Wait, or type ::cancel.", t->out.name);
+        return;
+    }
+
+    /* O_NONBLOCK: opening a named pipe would otherwise block until someone
+     * writes to it. It has no effect on the regular files we accept below. */
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if(fd < 0)
     {
         ui_system("Could not open '%s': %s", path, strerror(errno));
-        return TRANSFER_FAILED;
+        return;
     }
 
     struct stat st;
-    if(fstat(fileno(file), &st) != 0 || !S_ISREG(st.st_mode))
+    const char *name = path_basename(path);
+    size_t name_len = strlen(name);
+    if(fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || name_len == 0)
     {
         ui_system("'%s' is not a regular file.", path);
-        fclose(file);
-        return TRANSFER_FAILED;
+        close(fd);
+        return;
     }
     if(st.st_size > MAX_FILE_SIZE)
     {
-        ui_system("File too large (max %ld bytes).", (long)MAX_FILE_SIZE);
-        fclose(file);
-        return TRANSFER_FAILED;
+        ui_system("File too large (max %ld bytes).", MAX_FILE_SIZE);
+        close(fd);
+        return;
     }
+    if(name_len > 255)
+        name_len = 255;
 
-    const char *name = path_basename(path);
-    size_t name_len = strlen(name);
-    if(name_len == 0)
-    {
-        ui_system("Invalid file name.");
-        fclose(file);
-        return TRANSFER_FAILED;
-    }
-    if(name_len > MAX_FILENAME_LEN)
-        name_len = MAX_FILENAME_LEN;
+    t->out.state = OUT_OFFERED;
+    t->out.id++;
+    t->out.size = (uint32_t)st.st_size;
+    t->out.sent = 0;
+    t->out.fd = fd;
+    sanitize_for_display(name, t->out.name, sizeof(t->out.name));
 
-    uint32_t size = (uint32_t)st.st_size;
-
-    /* 1. Offer, 2. wait for ACK */
-    if(send_all(sock, PROTO_FILE_OFFER, strlen(PROTO_FILE_OFFER)) < 0)
-    {
-        fclose(file);
-        return TRANSFER_CONN_LOST;
-    }
-
-    char ack[sizeof(PROTO_ACK)] = {0};
-    size_t ack_len = strlen(PROTO_ACK);
-    ssize_t got = recv_with_timeout(sock, ack, ack_len, ACK_TIMEOUT_SEC);
-    if(got < 0 && errno == ETIMEDOUT)
-    {
-        ui_system("Peer did not acknowledge the transfer (timeout).");
-        fclose(file);
-        return TRANSFER_FAILED;
-    }
-    if(got <= 0)
-    {
-        fclose(file);
-        return TRANSFER_CONN_LOST;
-    }
-    if((size_t)got != ack_len || memcmp(ack, PROTO_ACK, ack_len) != 0)
-    {
-        ui_system("Unexpected reply from peer; transfer cancelled.");
-        fclose(file);
-        return TRANSFER_FAILED;
-    }
-
-    /* 3. Header: size, name length, name */
-    uint32_t size_net = htonl(size);
-    uint8_t len_byte = (uint8_t)name_len;
-    if(send_all(sock, &size_net, sizeof(size_net)) < 0 ||
-       send_all(sock, &len_byte, 1) < 0 ||
-       send_all(sock, name, name_len) < 0)
-    {
-        fclose(file);
-        return TRANSFER_CONN_LOST;
-    }
-
-    /* 4. Data. The header promised `size` bytes; if we cannot deliver them
-     * the stream is out of sync, so the connection has to go. */
-    char buffer[RECV_BUFFER];
-    uint32_t sent = 0;
-    while(sent < size)
-    {
-        size_t want = size - sent > sizeof(buffer) ? sizeof(buffer) : (size_t)(size - sent);
-        size_t got_bytes = fread(buffer, 1, want, file);
-        if(got_bytes == 0)
-        {
-            ui_system("Error reading '%s'; closing connection.", path);
-            fclose(file);
-            return TRANSFER_CONN_LOST;
-        }
-        if(send_all(sock, buffer, got_bytes) < 0)
-        {
-            fclose(file);
-            return TRANSFER_CONN_LOST;
-        }
-        sent += (uint32_t)got_bytes;
-    }
-    fclose(file);
-
-    ui_system("File sent: %.*s (%u bytes)", (int)name_len, name, (unsigned)sent);
-    return TRANSFER_OK;
+    uint8_t head[8];
+    put_u32(head, t->out.id);
+    put_u32(head + 4, t->out.size);
+    conn_send(c, REC_FILE_OFFER, head, sizeof(head), name, name_len);
+    ui_system("Offered %s (%u bytes). Waiting for the other side to accept.",
+              t->out.name, (unsigned)t->out.size);
 }
 
-/* Reads and discards `remaining` bytes so the stream stays in sync. */
-static TransferResult drain(int sock, uint32_t remaining)
+void transfer_pump(Transfer *t, Conn *c)
 {
-    char buffer[RECV_BUFFER];
-    while(remaining > 0)
+    /* One piece at a time: chat lines never queue behind much file data. */
+    if(t->out.state != OUT_SENDING || conn_has_output(c))
+        return;
+
+    if(t->out.sent == t->out.size)
     {
-        size_t chunk = remaining > sizeof(buffer) ? sizeof(buffer) : (size_t)remaining;
-        ssize_t got = recv_all(sock, buffer, chunk);
-        if(got < 0 || (size_t)got != chunk)
-            return TRANSFER_CONN_LOST;
-        remaining -= (uint32_t)got;
+        t->out.state = OUT_SENT;        /* now wait for DONE */
+        return;
     }
-    return TRANSFER_FAILED;
+
+    uint8_t id[4];
+    uint8_t chunk[FILE_CHUNK];
+    size_t left = t->out.size - t->out.sent;
+    ssize_t n = read(t->out.fd, chunk, left < sizeof(chunk) ? left : sizeof(chunk));
+    if(n < 0 && errno == EINTR)
+        return;
+    if(n <= 0)
+    {
+        ui_system("Could not read all of %s; transfer cancelled.", t->out.name);
+        send_id(c, REC_FILE_CANCEL, t->out.id);
+        out_finish(t);
+        return;
+    }
+    put_u32(id, t->out.id);
+    conn_send(c, REC_FILE_DATA, id, sizeof(id), chunk, (size_t)n);
+    t->out.sent += (uint32_t)n;
 }
 
-/* Creates DOWNLOAD_DIR/name, or name_1.ext, name_2.ext ... if it exists.
+/* ACCEPT, REJECT or DONE from the peer. */
+static bool on_reply(Transfer *t, uint8_t type, uint32_t id)
+{
+    if(id != t->out.id || id == 0)
+        return false;
+    if(t->out.state == OUT_IDLE)
+        return true;                    /* crossed our CANCEL */
+
+    if(type == REC_FILE_REJECT)
+    {
+        ui_system(t->out.state == OUT_OFFERED ? "The other side declined %s."
+                                              : "The other side stopped the transfer of %s.",
+                  t->out.name);
+        out_finish(t);
+        return true;
+    }
+    if(type == REC_FILE_ACCEPT && t->out.state == OUT_OFFERED)
+    {
+        t->out.state = OUT_SENDING;
+        return true;
+    }
+    /* DONE can arrive while we are still in OUT_SENDING if the last piece
+     * was just flushed, so go by the byte count. */
+    if(type == REC_FILE_DONE && t->out.state != OUT_OFFERED && t->out.sent == t->out.size)
+    {
+        ui_system("File sent: %s (%u bytes)", t->out.name, (unsigned)t->out.size);
+        out_finish(t);
+        return true;
+    }
+    return false;
+}
+
+/* ---- receiving ------------------------------------------------------------ */
+
+static void in_finish(Transfer *t, bool keep_file)
+{
+    if(t->in.fd >= 0)
+    {
+        close(t->in.fd);
+        if(!keep_file)
+            (void)unlinkat(t->in.dir_fd, t->in.saved_as, 0);
+    }
+    if(t->in.dir_fd >= 0)
+        close(t->in.dir_fd);
+    t->in.fd = -1;
+    t->in.dir_fd = -1;
+    t->in.state = IN_IDLE;
+}
+
+/* Opens DOWNLOAD_DIR itself, not whatever a symlink of that name points to. */
+static int open_download_dir(void)
+{
+    if(mkdir(DOWNLOAD_DIR, 0700) != 0 && errno != EEXIST)
+        return -1;
+    return open(DOWNLOAD_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+/* Creates name, or name_1.ext, name_2.ext ... if it exists, in dir_fd.
  * O_EXCL + O_NOFOLLOW: never overwrite and never follow a planted symlink. */
-static int open_unique(const char *name, char *path, size_t path_size)
+static int open_unique(int dir_fd, const char *name, char *saved_as, size_t size)
 {
     const char *dot = strrchr(name, '.');
     bool has_ext = (dot != NULL && dot != name);
@@ -192,114 +249,197 @@ static int open_unique(const char *name, char *path, size_t path_size)
     {
         int n;
         if(i == 0)
-            n = snprintf(path, path_size, "%s/%s", DOWNLOAD_DIR, name);
+            n = snprintf(saved_as, size, "%s", name);
         else
-            n = snprintf(path, path_size, "%s/%.*s_%d%s", DOWNLOAD_DIR, (int)stem_len, name, i, ext);
-        if(n < 0 || (size_t)n >= path_size)
+            n = snprintf(saved_as, size, "%.*s_%d%s", (int)stem_len, name, i, ext);
+        if(n < 0 || (size_t)n >= size)
         {
             errno = ENAMETOOLONG;
             return -1;
         }
 
-        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-        if(fd >= 0)
+        int fd = openat(dir_fd, saved_as, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if(fd >= 0 || errno != EEXIST)
             return fd;
-        if(errno != EEXIST)
-            return -1;
     }
     errno = EEXIST;
     return -1;
 }
 
-TransferResult transfer_accept_and_receive(int sock)
+static void in_complete(Transfer *t, Conn *c)
 {
-    if(send_all(sock, PROTO_ACK, strlen(PROTO_ACK)) < 0)
-        return TRANSFER_CONN_LOST;
-
-    uint32_t size_net;
-    if(recv_all(sock, &size_net, sizeof(size_net)) != (ssize_t)sizeof(size_net))
-        return TRANSFER_CONN_LOST;
-    uint32_t size = ntohl(size_net);
-
-    uint8_t name_len;
-    if(recv_all(sock, &name_len, 1) != 1)
-        return TRANSFER_CONN_LOST;
-
-    char name[MAX_FILENAME_LEN + 1];
-    if(name_len > 0 && recv_all(sock, name, name_len) != (ssize_t)name_len)
-        return TRANSFER_CONN_LOST;
-    name[name_len] = '\0';
-
-    /* An honest peer never announces more than the limit; draining an
-     * arbitrary 4 GB is not worth it, so treat it as a broken session. */
-    if((long)size > MAX_FILE_SIZE)
+    /* close() can report a delayed write error (full disk, network drive). */
+    int rc = close(t->in.fd);
+    t->in.fd = -1;
+    if(rc != 0)
     {
-        ui_system("Peer announced a file over %ld bytes; disconnecting.", (long)MAX_FILE_SIZE);
-        return TRANSFER_CONN_LOST;
+        ui_system("Error writing %s; file discarded.", t->in.saved_as);
+        (void)unlinkat(t->in.dir_fd, t->in.saved_as, 0);
+        send_id(c, REC_FILE_REJECT, t->in.id);
+    }
+    else
+    {
+        ui_system("File received: %s/%s (%u bytes)", DOWNLOAD_DIR, t->in.saved_as, (unsigned)t->in.size);
+        send_id(c, REC_FILE_DONE, t->in.id);
+    }
+    in_finish(t, true);
+}
+
+void transfer_accept(Transfer *t, Conn *c)
+{
+    if(t->in.state != IN_ASKING)
+    {
+        ui_system("There is no file offer to accept.");
+        return;
     }
 
-    char safe_name[MAX_FILENAME_LEN + 1];
-    if(sanitize_filename(name, safe_name, sizeof(safe_name)) != 0)
+    t->in.dir_fd = open_download_dir();
+    if(t->in.dir_fd >= 0)
+        t->in.fd = open_unique(t->in.dir_fd, t->in.name, t->in.saved_as, sizeof(t->in.saved_as));
+    if(t->in.fd < 0)
     {
-        ui_system("Rejected file with unsafe name.");
-        return drain(sock, size);
+        ui_system("Could not create a file in %s/: %s", DOWNLOAD_DIR, strerror(errno));
+        send_id(c, REC_FILE_REJECT, t->in.id);
+        in_finish(t, false);
+        return;
     }
 
-    if(mkdir(DOWNLOAD_DIR, 0700) != 0 && errno != EEXIST)
+    t->in.state = IN_RECEIVING;
+    send_id(c, REC_FILE_ACCEPT, t->in.id);
+    if(t->in.size == 0)
+        in_complete(t, c);
+}
+
+void transfer_reject(Transfer *t, Conn *c)
+{
+    if(t->in.state != IN_ASKING)
     {
-        ui_system("Could not create '%s/': %s", DOWNLOAD_DIR, strerror(errno));
-        return drain(sock, size);
+        ui_system("There is no file offer to reject.");
+        return;
+    }
+    send_id(c, REC_FILE_REJECT, t->in.id);
+    ui_system("Declined %s.", t->in.name);
+    in_finish(t, false);
+}
+
+static bool on_offer(Transfer *t, Conn *c, uint32_t id, const uint8_t *payload, size_t len)
+{
+    /* One offer at a time, with increasing ids. */
+    if(t->in.state != IN_IDLE || id <= t->in.id || len < 4 + 1 || len > 4 + 255)
+        return false;
+
+    char raw_name[256];
+    size_t name_len = len - 4;
+    memcpy(raw_name, payload + 4, name_len);
+    raw_name[name_len] = '\0';
+
+    t->in.id = id;
+    t->in.size = get_u32(payload);
+    t->in.received = 0;
+    if(t->in.size > (uint32_t)MAX_FILE_SIZE ||
+       sanitize_filename(raw_name, t->in.name, sizeof(t->in.name)) != 0)
+    {
+        ui_system("Refused a file offer: too large, or the name is not usable.");
+        send_id(c, REC_FILE_REJECT, id);
+        return true;
     }
 
-    char path[PATH_BUF];
-    int fd = open_unique(safe_name, path, sizeof(path));
-    if(fd < 0)
-    {
-        ui_system("Could not create file for '%s': %s", safe_name, strerror(errno));
-        return drain(sock, size);
-    }
+    t->in.state = IN_ASKING;
+    ui_system("File offer: %s", t->in.name);
+    ui_system("%u bytes. Type ::accept to save it in %s/, or ::reject.", (unsigned)t->in.size, DOWNLOAD_DIR);
+    return true;
+}
 
-    FILE *file = fdopen(fd, "wb");
-    if(file == NULL)
-    {
-        close(fd);
-        unlink(path);
-        ui_system("Could not open '%s' for writing.", path);
-        return drain(sock, size);
-    }
+static bool on_data(Transfer *t, Conn *c, uint32_t id, const uint8_t *data, size_t len)
+{
+    if(id != t->in.id || id == 0)
+        return false;
+    if(t->in.state == IN_IDLE)
+        return true;                    /* crossed our REJECT */
+    if(t->in.state != IN_RECEIVING || len == 0 || len > t->in.size - t->in.received)
+        return false;
 
-    char buffer[RECV_BUFFER];
-    uint32_t received = 0;
-    bool write_failed = false;
-    while(received < size)
+    for(size_t done = 0; done < len;)
     {
-        size_t chunk = size - received > sizeof(buffer) ? sizeof(buffer) : (size_t)(size - received);
-        ssize_t got = recv_all(sock, buffer, chunk);
-        if(got <= 0)
+        ssize_t n = write(t->in.fd, data + done, len - done);
+        if(n < 0 && errno == EINTR)
+            continue;
+        if(n <= 0)
         {
-            fclose(file);
-            unlink(path);
-            ui_system("Connection lost during transfer of '%s'.", safe_name);
-            return TRANSFER_CONN_LOST;
+            ui_system("Error writing %s: %s. File discarded.", t->in.saved_as, strerror(errno));
+            send_id(c, REC_FILE_REJECT, id);
+            in_finish(t, false);
+            return true;
         }
-        /* Keep reading after a write error so the stream stays in sync. */
-        if(!write_failed && fwrite(buffer, 1, (size_t)got, file) != (size_t)got)
-            write_failed = true;
-        received += (uint32_t)got;
+        done += (size_t)n;
     }
+    t->in.received += (uint32_t)len;
+    if(t->in.received == t->in.size)
+        in_complete(t, c);
+    return true;
+}
 
-    if(fclose(file) != 0)
-        write_failed = true;
-
-    if(write_failed)
+static bool on_cancel(Transfer *t, uint32_t id)
+{
+    if(id != t->in.id || id == 0)
+        return false;
+    if(t->in.state != IN_IDLE)
     {
-        unlink(path);
-        ui_system("Error writing '%s'; file discarded.", path);
-        return TRANSFER_FAILED;
+        ui_system("The other side cancelled %s.", t->in.name);
+        in_finish(t, false);
     }
+    return true;
+}
 
-    ui_system("File received: %s (%u bytes)", path, (unsigned)received);
-    return TRANSFER_OK;
+/* ---- both directions ------------------------------------------------------ */
+
+bool transfer_on_record(Transfer *t, Conn *c, uint8_t type, const uint8_t *payload, size_t len)
+{
+    if(len < 4)
+        return false;
+    uint32_t id = get_u32(payload);
+    payload += 4;
+    len -= 4;
+
+    switch(type)
+    {
+        case REC_FILE_OFFER:  return on_offer(t, c, id, payload, len);
+        case REC_FILE_DATA:   return on_data(t, c, id, payload, len);
+        case REC_FILE_CANCEL: return len == 0 && on_cancel(t, id);
+        case REC_FILE_ACCEPT:
+        case REC_FILE_REJECT:
+        case REC_FILE_DONE:   return len == 0 && on_reply(t, type, id);
+        default:              return false;
+    }
+}
+
+void transfer_cancel(Transfer *t, Conn *c)
+{
+    if(t->out.state == OUT_IDLE && t->in.state != IN_RECEIVING)
+    {
+        ui_system("No transfer to cancel.");
+        return;
+    }
+    if(t->out.state != OUT_IDLE)
+    {
+        send_id(c, REC_FILE_CANCEL, t->out.id);
+        ui_system("Cancelled sending %s.", t->out.name);
+        out_finish(t);
+    }
+    if(t->in.state == IN_RECEIVING)
+    {
+        send_id(c, REC_FILE_REJECT, t->in.id);
+        ui_system("Cancelled receiving %s; file discarded.", t->in.name);
+        in_finish(t, false);
+    }
+}
+
+void transfer_shutdown(Transfer *t)
+{
+    if(t->in.state == IN_RECEIVING)
+        ui_system("%s was incomplete and has been discarded.", t->in.name);
+    out_finish(t);
+    in_finish(t, false);
 }
 
 int sanitize_filename(const char *in, char *out, size_t out_size)
